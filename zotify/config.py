@@ -26,6 +26,34 @@ from zotify.termoutput import *
 Streamer = CdnManager.Streamer
 
 
+AUDIO_KEY_DENIED_CODE = 1
+AUDIO_KEY_ISSUE_URL = "https://github.com/Googolplexed0/zotify/issues/210"
+
+
+class AudioKeyDeniedError(RuntimeError):
+    """ Spotify refused every audio key for this account, so no Content in the Query can be downloaded """
+
+
+class AudioKeyErrorWatcher(logging.Filter):
+    """ librespot only logs the AudioKeyManager error code, it does not raise it - record it here """
+    _PREFIX = "Audio key error, code: "
+    last_code: int | None = None
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if msg.startswith(self._PREFIX):
+            try: AudioKeyErrorWatcher.last_code = int(msg.removeprefix(self._PREFIX))
+            except ValueError: pass
+        return True # never suppress the record
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.last_code = None
+
+
+logging.getLogger("Librespot:AudioKeyManager").addFilter(AudioKeyErrorWatcher())
+
+
 CONFIG_VALUES = {
     # Main Options
     ROOT_PATH:                  { DEFAULT: '~/Music/Zotify Music',    TYPE: str,    ARG: ('-rp', '--root-path'                     ,) },
@@ -804,7 +832,8 @@ class Zotify:
     
     # DYNAMIC PER SESSION
     FORCE_STREAM_API_CALLS  : bool                      = False
-    
+    AUDIO_KEY_EVER_GRANTED  : bool                      = False
+
     # DYNAMIC PER QUERY
     TOTAL_API_CALLS         : int                       = None
     DATETIME_LAUNCH         : str                       = None
@@ -1119,19 +1148,39 @@ class Zotify:
             cls.FORCE_STREAM_API_CALLS = True
             return cls.get_content_stream(content, use_qual_pref=use_qual_pref, allow_reconn=allow_reconn)
         
+        def audio_key_fail(e: RuntimeError) -> None:
+            gid, fileid = e.args[0].split('! ')[1].split(', ')
+            ids = f'GID: {gid[5:]} - File_ID: {fileid[8:]}'
+            code = AudioKeyErrorWatcher.last_code
+            if code != AUDIO_KEY_DENIED_CODE:
+                code_str = f' (AUDIO KEY ERROR CODE {code})' if code is not None else ''
+                fail_print(e, PrintChannel.ERROR, f'FAILED TO FETCH AUDIO KEY{code_str} - MAY BE CAUSED BY RATE LIMITS (CONSIDER INCREASING `BULK_WAIT_TIME`)\n' + ids)
+                return
+            denied = f'FAILED TO FETCH AUDIO KEY - SPOTIFY DENIED THE REQUEST (AUDIO KEY ERROR CODE {code})\n' + \
+                      'THIS IS NOT A RATE LIMIT - CHANGING `BULK_WAIT_TIME` OR RETRYING WILL NOT HELP\n'
+            if cls.AUDIO_KEY_EVER_GRANTED: # account has worked this session, so the denial is specific to this Content
+                fail_print(e, PrintChannel.ERROR, denied + ids)
+                return
+            fail_print(e, PrintChannel.ERROR, denied +
+                                              'SPOTIFY NO LONGER GRANTS AUDIO KEYS TO MANY ACCOUNTS (MOSTLY NEWER ONES)\n' +
+                                              'NO CONTENT CAN BE DOWNLOADED WITH THIS ACCOUNT - THERE IS NO KNOWN WORKAROUND\n' +
+                                             f'SEE {AUDIO_KEY_ISSUE_URL}\n' + ids)
+            raise AudioKeyDeniedError('Spotify denied the audio key for this account, aborting Query') from None
+
+        AudioKeyErrorWatcher.reset()
         try:
             qual = cls.DOWNLOAD_QUALITY if use_qual_pref else cls.parse_dl_quality()[1]
             allow_risky = content.file_ids and not cls.FORCE_STREAM_API_CALLS
             Printer.logger(f'Fetching stream for {content.type_attr}:{content.id} at quality {qual.preferred.name}')
-            return risky(qual) if allow_risky else safe(qual)
+            stream = risky(qual) if allow_risky else safe(qual)
+            if stream is not None: cls.AUDIO_KEY_EVER_GRANTED = True
+            return stream
         except FeederException as e:
             return retry_qual(e)
         except RuntimeError as e:
             if require_reconn(e): return retry_reconn(e)
             elif isinstance(e.args[0], str) and 'Failed fetching audio key!' in e.args[0]:
-                gid, fileid = e.args[0].split('! ')[1].split(', ')
-                fail_print(e, PrintChannel.ERROR, 'FAILED TO FETCH AUDIO KEY - MAY BE CAUSED BY RATE LIMITS (CONSIDER INCREASING `BULK_WAIT_TIME`)\n' +
-                                                 f'GID: {gid[5:]} - File_ID: {fileid[8:]}')
+                audio_key_fail(e)
             elif isinstance(e.args[0], int): # assume HTTP error
                 status_str = cls.api_status_str(e.args[0])
                 fail_print(e, PrintChannel.ERROR, f'(ASSUMED HTTP) RUNTIME ERROR - STATUS CODE {e.args[0]}\n' + status_str)

@@ -4,7 +4,7 @@ import subprocess
 from time import time, sleep
 from uuid import uuid4
 
-from zotify.config import Zotify, Streamer, HTTPError
+from zotify.config import Zotify, Streamer, HTTPError, AudioKeyDeniedError
 from zotify.utils import *
 
 
@@ -1378,6 +1378,9 @@ class Query(Container):
         if isinstance(interrupt, KeyboardInterrupt):
             Printer.hashtaged(PrintChannel.MANDATORY, 'USER CANCELED DOWNLOADS EARLY\n'+
                                                       'ATTEMPTING TO CLEAN UP')
+        elif isinstance(interrupt, AudioKeyDeniedError):
+            Printer.hashtaged(PrintChannel.ERROR, 'DOWNLOADS ABORTED - SPOTIFY DENIES AUDIO KEYS FOR THIS ACCOUNT\n'+
+                                                  'ATTEMPTING TO CLEAN UP')
         elif interrupt is not None:
             Printer.hashtaged(PrintChannel.ERROR, 'UNEXPECTED ERROR DURING DOWNLOADS\n'+
                                                   'ATTEMPTING TO CLEAN UP')
@@ -1390,7 +1393,7 @@ class Query(Container):
         if interrupt is not None:
             Printer.hashtaged(PrintChannel.MANDATORY, 'CLEAN UP COMPLETE')
             Printer.logger(interrupt, PrintChannel.ERROR)
-            if not isinstance(interrupt, KeyboardInterrupt):
+            if not isinstance(interrupt, (KeyboardInterrupt, AudioKeyDeniedError)):
                 Printer.hashtaged(PrintChannel.ERROR, 'LOGGING ERROR AND TRACEBACK')
                 Printer.logger(self.__dict__, PrintChannel.ERROR)
                 raise interrupt.with_traceback(traceback)
